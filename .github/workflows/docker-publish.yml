@@ -32,7 +32,7 @@ jobs:
           - name: frontend
             context: ./frontend
             file: ./frontend/Dockerfile
-            repo: todo-frontend
+            repo: poc/todo-frontend
 
     steps:
       - name: Checkout repository
