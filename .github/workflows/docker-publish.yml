@@ -95,3 +95,71 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+# À coller à la suite du job "build-scan-push", au même niveau d'indentation (sous "jobs:")
+  deploy:
+    name: Deploy to ECS (test)
+    needs: build-scan-push          # ne démarre que si les 2 images (backend + frontend) sont poussées
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    concurrency:
+      group: deploy-ecs
+      cancel-in-progress: false
+
+    env:
+      ECR_BACKEND_REPO: poc/todo-backend
+      ECR_FRONTEND_REPO: poc/todo-frontend
+      ECS_CLUSTER: todo-cluster
+      ECS_SERVICE: todo-app-task-service-v2
+      BACKEND_CONTAINER: todo-app-backend
+      FRONTEND_CONTAINER: todo-app-frontend
+
+    steps:
+      - name: Compute image tag
+        id: tag
+        # Même format que docker/metadata-action : sha- + 7 premiers caractères du commit
+        run: echo "value=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download current task definition
+        run: |
+          TD_ARN=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          aws ecs describe-task-definition \
+            --task-definition "$TD_ARN" \
+            --query taskDefinition > task-definition.json
+
+      - name: Render task definition (backend)
+        id: render-backend
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.BACKEND_CONTAINER }}
+          image: ${{ env.ECR_REGISTRY }}/${{ env.ECR_BACKEND_REPO }}:${{ steps.tag.outputs.value }}
+
+      - name: Render task definition (frontend)
+        id: render-frontend
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${{ steps.render-backend.outputs.task-definition }}
+          container-name: ${{ env.FRONTEND_CONTAINER }}
+          image: ${{ env.ECR_REGISTRY }}/${{ env.ECR_FRONTEND_REPO }}:${{ steps.tag.outputs.value }}
+
+      - name: Deploy to Amazon ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-frontend.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
