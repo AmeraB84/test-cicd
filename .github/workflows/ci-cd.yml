@@ -236,7 +236,7 @@ jobs:
             container: frontend
             port: 8080
             tg_var: TG_FRONTEND_ARN
-            autoscale: false
+            autoscale: true
             min_tasks: 1
             max_tasks: 1
             resource_label: ${{ secrets.ALB_FRONTEND_LABEL }}
