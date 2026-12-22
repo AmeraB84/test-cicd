@@ -239,7 +239,7 @@ jobs:
             autoscale: true
             min_tasks: 1
             max_tasks: 1
-            resource_label: arn:aws:elasticloadbalancing:eu-north-1:397587452126:loadbalancer/targetgroup/todo-frontend-tg/10ff466ebfe13a4be4
+            resource_label: app/alb-todo-poc/25e7d50012a77b02/targetgroup/todo-frontend-tg/10ff466ebfe13a4be4
           - name: backend
             repo: poc/todo-backend
             service: todo-backend-service
@@ -250,7 +250,7 @@ jobs:
             autoscale: true
             min_tasks: 1
             max_tasks: 3
-            resource_label: arn:aws:elasticloadbalancing:eu-north-1:397587452126:loadbalancer/targetgroup/todo-backend-tg/109da3d39a59204590
+            resource_label: app/alb-todo-poc/25e7d50012a77b02/targetgroup/todo-backend-tg/109da3d39a59204590
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
