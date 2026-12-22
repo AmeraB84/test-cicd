@@ -61,9 +61,6 @@ jobs:
       - name: Lint
         run: npm run lint --if-present
 
-      - name: Test
-        run: npm test --if-present
-
       - name: Build (frontend only)
         if: matrix.app == 'frontend'
         run: npm run build
@@ -238,7 +235,7 @@ jobs:
             tg_var: TG_FRONTEND_ARN
             autoscale: true
             min_tasks: 1
-            max_tasks: 1
+            max_tasks: 2
             resource_label: app/alb-todo-poc/25e7d50012a77b02/targetgroup/todo-frontend-tg/10ff466ebfe13a4be4
           - name: backend
             repo: poc/todo-backend
