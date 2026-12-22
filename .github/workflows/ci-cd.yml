@@ -1,0 +1,352 @@
+name: CI/CD - Build, Scan and Deploy to ECS
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".aws/**"
+      - ".github/workflows/ci-cd.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".aws/**"
+      - ".github/workflows/ci-cd.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-north-1
+  ECR_REGISTRY: 397587452126.dkr.ecr.eu-north-1.amazonaws.com
+  ECS_CLUSTER: todo-cicd
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1) Tests (backend + frontend)
+  # ---------------------------------------------------------------
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [backend, frontend]
+    defaults:
+      run:
+        working-directory: ${{ matrix.app }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Test
+        run: npm test --if-present
+
+      - name: Build (frontend only)
+        if: matrix.app == 'frontend'
+        run: npm run build
+
+      - name: Smoke test (backend only)
+        if: matrix.app == 'backend'
+        run: |
+          node server.js &
+          SERVER_PID=$!
+          sleep 5
+          curl --fail --retry 5 --retry-delay 2 http://localhost:3001/api/todos || (kill $SERVER_PID; exit 1)
+          kill $SERVER_PID
+
+  # ---------------------------------------------------------------
+  # 2) Build, scan, push
+  # ---------------------------------------------------------------
+  build-scan-push:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            context: ./backend
+            file: ./backend/Dockerfile
+            repo: poc/todo-backend
+          - name: frontend
+            context: ./frontend
+            file: ./frontend/Dockerfile
+            repo: poc/todo-frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfile
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: ${{ matrix.file }}
+          failure-threshold: error
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.ECR_REGISTRY }}/${{ matrix.repo }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build local image for Trivy scan
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: local-${{ matrix.name }}:scan
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      # Rapport complet (non bloquant)
+      - name: Trivy scan (SARIF report)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-${{ matrix.name }}:scan
+          format: sarif
+          output: trivy-${{ matrix.name }}.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Upload SARIF to GitHub Security
+        if: >-
+          always() &&
+          github.event.pull_request.head.repo.fork != true &&
+          github.actor != 'dependabot[bot]'
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-${{ matrix.name }}.sarif
+          category: trivy-${{ matrix.name }}
+
+      - name: Upload Trivy report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ matrix.name }}
+          path: trivy-${{ matrix.name }}.sarif
+          retention-days: 7
+
+      # Gate bloquant sur CRITICAL
+      - name: Trivy scan (fail on CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-${{ matrix.name }}:scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      # Push uniquement hors pull request
+      - name: Configure AWS credentials
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push verified image to Amazon ECR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: Summary
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### ${{ matrix.name }} pushed"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------
+  # 3) Déploiement : un service ECS par composant (main uniquement)
+  # ---------------------------------------------------------------
+  deploy:
+    needs: build-scan-push
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: frontend
+            repo: poc/todo-frontend
+            service: todo-frontend-service
+            task_file: .aws/task-definition-frontend.json
+            container: frontend
+            port: 8080
+            tg_var: TG_FRONTEND_ARN
+            autoscale: false
+            min_tasks: 1
+            max_tasks: 1
+          - name: backend
+            repo: poc/todo-backend
+            service: todo-backend-service
+            task_file: .aws/task-definition-backend.json
+            container: backend
+            port: 3001
+            tg_var: TG_BACKEND_ARN
+            autoscale: true
+            min_tasks: 1
+            max_tasks: 3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Compute image tag
+        id: vars
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Render task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${{ matrix.task_file }}
+          container-name: ${{ matrix.container }}
+          image: ${{ env.ECR_REGISTRY }}/${{ matrix.repo }}:${{ steps.vars.outputs.tag }}
+
+      - name: Register task definition
+        id: register
+        run: |
+          ARN=$(aws ecs register-task-definition \
+            --cli-input-json "file://${{ steps.render.outputs.task-definition }}" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "arn=$ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update ECS service
+        env:
+          SERVICE: ${{ matrix.service }}
+          TASK_ARN: ${{ steps.register.outputs.arn }}
+          CONTAINER: ${{ matrix.container }}
+          PORT: ${{ matrix.port }}
+          TG_ARN: ${{ vars[matrix.tg_var] }}
+          MIN_TASKS: ${{ matrix.min_tasks }}
+        run: |
+          STATUS=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" --services "$SERVICE" \
+            --query 'services[0].status' --output text 2>/dev/null || echo "MISSING")
+
+          if [ "$STATUS" = "ACTIVE" ]; then
+            echo "Service existant : mise à jour"
+            aws ecs update-service \
+              --cluster "$ECS_CLUSTER" \
+              --service "$SERVICE" \
+              --task-definition "$TASK_ARN"
+          else
+            echo "Service absent : création"
+            aws ecs create-service \
+              --cluster "$ECS_CLUSTER" \
+              --service-name "$SERVICE" \
+              --task-definition "$TASK_ARN" \
+              --desired-count "$MIN_TASKS" \
+              --launch-type FARGATE \
+              --network-configuration "awsvpcConfiguration={subnets=[${{ vars.SUBNETS }}],securityGroups=[${{ vars.SECURITY_GROUPS }}],assignPublicIp=ENABLED}" \
+              --load-balancers "targetGroupArn=$TG_ARN,containerName=$CONTAINER,containerPort=$PORT" \
+              --health-check-grace-period-seconds 60 \
+              --deployment-configuration "deploymentCircuitBreaker={enable=true,rollback=true}"
+          fi
+
+      - name: Configure auto scaling
+        if: matrix.autoscale == true
+        env:
+          SERVICE: ${{ matrix.service }}
+          RESOURCE_LABEL: ${{ vars.ALB_BACKEND_LABEL }}
+          MIN_TASKS: ${{ matrix.min_tasks }}
+          MAX_TASKS: ${{ matrix.max_tasks }}
+        run: |
+          aws application-autoscaling register-scalable-target \
+            --service-namespace ecs \
+            --scalable-dimension ecs:service:DesiredCount \
+            --resource-id "service/$ECS_CLUSTER/$SERVICE" \
+            --min-capacity "$MIN_TASKS" \
+            --max-capacity "$MAX_TASKS"
+
+          aws application-autoscaling put-scaling-policy \
+            --service-namespace ecs \
+            --scalable-dimension ecs:service:DesiredCount \
+            --resource-id "service/$ECS_CLUSTER/$SERVICE" \
+            --policy-name ALBRequestCountPerTarget \
+            --policy-type TargetTrackingScaling \
+            --target-tracking-scaling-policy-configuration "{
+              \"TargetValue\": 10,
+              \"PredefinedMetricSpecification\": {
+                \"PredefinedMetricType\": \"ALBRequestCountPerTarget\",
+                \"ResourceLabel\": \"$RESOURCE_LABEL\"
+              },
+              \"ScaleOutCooldown\": 60,
+              \"ScaleInCooldown\": 30
+            }"
+
+      - name: Wait for service stability
+        run: |
+          aws ecs wait services-stable \
+            --cluster "$ECS_CLUSTER" \
+            --services "${{ matrix.service }}"
