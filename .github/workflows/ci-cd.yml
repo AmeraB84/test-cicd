@@ -239,6 +239,7 @@ jobs:
             autoscale: false
             min_tasks: 1
             max_tasks: 1
+            resource_label: ${{ secrets.ALB_FRONTEND_LABEL }}
           - name: backend
             repo: poc/todo-backend
             service: todo-backend-service
@@ -249,6 +250,7 @@ jobs:
             autoscale: true
             min_tasks: 1
             max_tasks: 3
+            resource_label: ${{ secrets.ALB_BACKEND_LABEL }}
 
     steps:
       - name: Checkout repository
@@ -329,7 +331,7 @@ jobs:
         if: matrix.autoscale == true
         env:
           SERVICE: ${{ matrix.service }}
-          RESOURCE_LABEL: ${{ secrets.ALB_BACKEND_LABEL }}
+          RESOURCE_LABEL: ${{ matrix.resource_label }}
           MIN_TASKS: ${{ matrix.min_tasks }}
           MAX_TASKS: ${{ matrix.max_tasks }}
         run: |
